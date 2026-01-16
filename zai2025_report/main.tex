@@ -1,0 +1,539 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[english]{babel}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath, amssymb}
+\usepackage{geometry}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{xcolor}
+
+\geometry{margin=2.5cm}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  frame=single,
+  showstringspaces=false,
+  tabsize=4,
+  language=Python,
+  keywordstyle=\color{blue},
+  commentstyle=\color{gray},
+  stringstyle=\color{teal},
+}
+
+\title{RoadBuddy: Training and Inference Pipeline with Qwen3-VL LoRA}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section{Motivation and Problem Setting}
+
+The RoadBuddy task asks a model to watch dashcam videos from Vietnamese roads, read a multiple--choice question about traffic situations or traffic law, and finally output exactly one character such as \texttt{A}, \texttt{B}, \texttt{C}, or \texttt{D}. Each question may require the model to combine visual understanding of traffic signs, lanes, and vehicles with knowledge of Vietnamese traffic regulations.
+
+When we first evaluated a pure zero-shot baseline using \textbf{Qwen3-VL-4B-Instruct} directly on the Zalo Traffic VQA dataset, we observed that the model achieved only about \textbf{46\% accuracy}. This is better than random guessing, which would be around 25\% for four choices, but it is still far from being reliable enough to assist drivers in critical traffic scenarios. In particular, the model was not consistently interpreting Vietnamese road scenes and was not always respecting the requirement to answer with a single option letter.
+
+This situation motivated us to design a dedicated fine-tuning pipeline. The goal of the pipeline is to adapt the base vision--language model to the RoadBuddy domain, to encode multiple frames per video, to force a strict answer format (single letter), and to prepare an inference script that can run on the public test set to produce a submission file. The following sections describe the training and inference methodology step by step, along with the corresponding Python code as concrete examples.
+
+\section{LoRA Fine-Tuning of Qwen3-VL on Multi-Frame Traffic VQA for RoadBuddy}
+
+The goal of this pipeline is to adapt a general-purpose vision–language model, Qwen3-VL-4B, to the specific demands of RoadBuddy, a Vietnamese traffic assistant that must answer multiple-choice questions about road situations from dashcam videos. In the zero-shot setting, the base model achieves only around 46\% accuracy on the training data of Zalo traffic VQA benchmark, which is insufficient for a system that aspires to provide trustworthy guidance about traffic laws and safe driving. The core idea of our approach is to use parameter-efficient fine-tuning with LoRA on a multi-frame VQA dataset built from Zalo traffic videos. By exposing the model to real Vietnamese traffic scenes and forcing it to map visual evidence plus a structured question into a single-choice answer, we align both the language head and the vision encoder with the RoadBuddy domain.
+
+\subsection{Problem Setting and Data Representation}
+
+Each training example is a short annotated clip from the Zalo traffic dataset. The annotation includes the video path, a question about the scene, a set of answer options, and the correct option. Since individual frames may be blurry or occluded, a single image is often not enough to understand the situation; for example, the presence of a “No Entry” sign may be visible only in one frame, while the relative motion of vehicles is distributed across several frames. Therefore, we treat each video sample as a set of key frames and train the model to attend jointly to multiple images.
+
+The dataset is stored as a JSON file. Each element in the \texttt{"data"} list contains the fields \texttt{"video\_path"}, \texttt{"question"}, \texttt{"choices"}, and \texttt{"answer"}. In addition, frames are pre-extracted from each video and saved as JPEGs under a folder named after the video basename. This structure allows the training pipeline to efficiently load a handful of frames per sample without re-decoding the entire video.
+
+\subsection{Multi-Frame VQA Dataset and Prompt Construction}
+
+To feed multi-frame examples into Qwen3-VL, we implement a custom dataset class \texttt{FramesVQADataset}. For each JSON entry, the dataset resolves the corresponding frame directory and chooses up to \texttt{max\_images} frames according to a configurable strategy (uniform, random, or first \textit{k} frames). This design captures different temporal views of the scene. Uniform sampling ensures coverage of the clip, while random sampling increases robustness to overfitting on specific frames.
+
+The dataset also constructs a structured dialogue-style prompt for the vision–language model. We explicitly tell the model that it is a traffic-law-aware assistant and that it must output only a single character corresponding to the correct answer option. The following code demonstrates how this is implemented.
+
+\begin{lstlisting}[language=Python]
+class FramesVQADataset(Dataset):
+    def __init__(
+        self,
+        json_path: str,
+        frames_root: str,
+        processor,
+        max_images: int = 4,
+        short_side: int = 448,
+        indices: List[int] | None = None,
+        frame_picker: str = "uniform",
+        seed: int = 42,
+        mode: str = "train",  # "train" or "eval"
+    ):
+        # Load all annotated examples from the JSON file
+        with open(json_path, "r", encoding="utf-8") as f:
+            js = json.load(f)
+        all_items = js["data"]
+
+        # Optionally restrict to a subset of indices (e.g., train or validation)
+        self.items = [all_items[i] for i in indices] if indices else all_items
+        self.frames_root = frames_root
+        self.processor = processor
+        self.max_images = max_images
+        self.short_side = short_side
+        self.frame_picker = frame_picker
+        self.rng = random.Random(seed)
+        self.mode = mode
+
+    def __len__(self):
+        return len(self.items)
+
+    def _load_images(self, video_path: str):
+        """
+        Load up to max_images frames for a given video.
+
+        This step provides the model with multiple views of the same traffic
+        situation, which helps it handle motion blur, temporary occlusions,
+        and signs that appear only in a subset of frames.
+        """
+        vid_base = os.path.splitext(os.path.basename(video_path))[0]
+        folder = os.path.join(self.frames_root, vid_base)
+        paths_all = sorted(glob.glob(os.path.join(folder, "f*.jpg")))
+
+        # Select a subset of frames
+        if self.max_images <= 0:
+            chosen = []
+        else:
+            # For evaluation we always use uniform sampling for determinism
+            if self.mode == "eval":
+                chosen = pick_uniform(paths_all, self.max_images)
+            else:
+                # During training we can choose between uniform, random, or first_k
+                if self.frame_picker == "uniform":
+                    chosen = pick_uniform(paths_all, self.max_images)
+                elif self.frame_picker == "random":
+                    chosen = pick_random(paths_all, self.max_images, self.rng)
+                else:  # "first_k"
+                    chosen = pick_first_k(paths_all, self.max_images)
+
+        imgs = []
+        for p in chosen:
+            try:
+                im = Image.open(p).convert("RGB")
+                im = resize_short_side(im, self.short_side)
+                imgs.append(im)
+            except Exception:
+                # If a frame is corrupted, we simply skip it
+                continue
+
+        # If no valid frames can be loaded, fall back to a blank image
+        if not imgs:
+            imgs = [Image.new("RGB", (self.short_side, self.short_side), "white")]
+        return imgs
+
+    def __getitem__(self, idx):
+        """
+        Construct a single multi-frame VQA training example.
+
+        We build an instruction-style prompt and attach all selected frames
+        as the visual context. The label is a single letter (A/B/C/D/...).
+        """
+        ex = self.items[idx]
+        images = self._load_images(ex["video_path"])  # List[PIL.Image]
+
+        # Question and options
+        q = (ex["question"] or "").strip()
+        choices = "\n".join(ex.get("choices", []))
+
+        # Instruction: we constrain the model to produce only a single letter
+        instruction = (
+            "You are an assistant who understands Vietnamese traffic law.\n"
+            "Task: ONLY answer with exactly one character (A/B/C/D/...). "
+            "Do not explain your reasoning.\n"
+            "The correct answer is one of the options below.\n"
+        )
+
+        user_text = (
+            f"{instruction}"
+            f"Question: {q}\n"
+            f"Options:\n{choices}\n"
+            "Please reply strictly in the format: 'Answer: X'\n"
+            "Answer: "
+        )
+
+        # Build a chat-style message for the Qwen3-VL processor
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    *({"type": "image", "image": img} for img in images),
+                    {"type": "text", "text": user_text},
+                ],
+            }
+        ]
+        prompt = self.processor.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+
+        # Convert the ground-truth answer into a single letter
+        label_letter = extract_letter(ex.get("answer", "A"))
+        return {"prompt": prompt, "images": images, "label_text": label_letter}
+\end{lstlisting}
+
+By enforcing this strict single-letter output format, we make evaluation simple and robust. The model’s output token at the end of the sequence can be directly compared to the true option, which is ideal for computing accuracy and analyzing failure cases in RoadBuddy.
+
+\subsection{Collation and Loss Masking}
+
+To train the model in a causal language modeling fashion, we concatenate the prompt and the answer into a single sequence and feed it through the Qwen tokenizer and vision processor. Only the answer tokens should contribute to the loss; the prompt tokens are treated as context. The collator constructs the batch and masks the prompt portion of the labels with \texttt{-100}, which is the standard ignore index for cross-entropy in PyTorch.
+
+\begin{lstlisting}[language=Python]
+@dataclass
+class Collator:
+    processor: Any
+    max_length: int = 1024
+
+    def __call__(self, features: List[Dict[str, Any]]) -> Dict[str, torch.Tensor]:
+        """
+        Prepare a batch for training.
+
+        We append the ground-truth label letter to each prompt so that
+        the model learns to generate this letter as the final token.
+        All prompt tokens are masked out in the labels.
+        """
+        texts = [f["prompt"] for f in features]
+        img_batch = [f["images"] for f in features]
+        labels_txt = [f["label_text"] for f in features]
+
+        # Full text = prompt + label (e.g. "... Answer: A")
+        full_texts = [t + l for t, l in zip(texts, labels_txt)]
+        batch = self.processor(
+            text=full_texts,
+            images=img_batch,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=self.max_length,
+        )
+
+        # Build a tokenized version for prompts only
+        prompt_only = self.processor.tokenizer(
+            texts,
+            padding=True,
+            return_tensors="pt",
+            add_special_tokens=False,
+            truncation=True,
+            max_length=self.max_length,
+        )
+        labels = batch["input_ids"].clone()
+
+        # Ensure a valid pad token is defined
+        pad_id = self.processor.tokenizer.pad_token_id
+        if pad_id is None:
+            pad_id = self.processor.tokenizer.eos_token_id
+            self.processor.tokenizer.pad_token = self.processor.tokenizer.eos_token
+
+        # Mask all prompt tokens in the labels
+        for i in range(labels.size(0)):
+            plen = (prompt_only["input_ids"][i] != pad_id).sum().item()
+            labels[i, :plen] = -100
+
+        batch["labels"] = labels
+        return batch
+\end{lstlisting}
+
+This masking strategy ensures that the model focuses its capacity on predicting the final answer character rather than reproducing the prompt. For RoadBuddy, this is crucial: we care about whether the system chooses the correct sign or maneuver, not about its ability to echo the question.
+
+\subsection{Vision–Language Model and LoRA Configuration}
+
+We adopt \texttt{unsloth/Qwen3-VL-4B-Instruct} as our base model and load it via Unsloth's \texttt{FastVisionModel}, which supports 4-bit quantization and efficient gradient checkpointing. This is important in practice because training a full 4B vision–language model with multi-frame input would otherwise exceed the available GPU memory. We then attach LoRA adapters to the attention and MLP projection layers, enabling parameter-efficient fine-tuning of both the language and vision parts of the model while keeping the original weights frozen.
+
+\begin{lstlisting}[language=Python]
+DEFAULT_MODEL = "unsloth/Qwen3-VL-4B-Instruct"
+
+def build_model_and_processor(model_name: str = DEFAULT_MODEL, lora_r: int = 32):
+    """
+    Load a 4-bit Qwen3-VL model with Unsloth and attach LoRA adapters.
+
+    Training only the LoRA parameters allows us to specialize the model
+    to Vietnamese traffic videos while keeping the base model stable
+    and memory usage low.
+    """
+    # Load the base vision-language model in 4-bit mode
+    model, processor = FastVisionModel.from_pretrained(
+        model_name=model_name,
+        load_in_4bit=True,
+        load_in_8bit=False,
+        load_in_16bit=False,
+        device_map="auto",
+        use_gradient_checkpointing="unsloth",
+        max_lora_rank=lora_r,
+        trust_remote_code=True,
+        fast_inference=False,
+    )
+
+    # Configure LoRA for attention and MLP projections
+    lora = LoraConfig(
+        r=lora_r,
+        lora_alpha=2 * lora_r,
+        lora_dropout=0.05,
+        bias="none",
+        task_type="CAUSAL_LM",
+        target_modules=[
+            "q_proj", "k_proj", "v_proj", "o_proj",
+            "gate_proj", "up_proj", "down_proj",
+        ],
+    )
+    model = get_peft_model(model, lora)
+    model.config.use_cache = False  # must disable for training
+
+    return model, processor
+\end{lstlisting}
+
+From the perspective of RoadBuddy, this design allows us to capture both linguistic and visual nuances of Vietnamese traffic. The language head learns to robustly interpret the phrasing of questions and option texts, while the vision LoRA layers become more sensitive to local traffic signs, lane markings, and vehicle configurations specific to Vietnamese roads.
+
+\subsection{Training Regime, Evaluation, and Metric}
+
+We split the dataset by video to avoid leaking frames from the same clip across training and validation. For each video path, we group the corresponding indices and then divide the video set into training and validation subsets. This ensures that the validation accuracy better reflects generalization to unseen scenes rather than memorization of specific videos.
+
+\begin{lstlisting}[language=Python]
+with open(args.dataset_json, "r", encoding="utf-8") as f:
+    data = json.load(f)["data"]
+
+from collections import defaultdict
+vid2idx = defaultdict(list)
+for i, ex in enumerate(data):
+    vid2idx[ex["video_path"]].append(i)
+
+all_vids = list(vid2idx.keys())
+random.Random(args.seed).shuffle(all_vids)
+cut_vid = int(len(all_vids) * 0.95)
+train_vids = set(all_vids[:cut_vid])
+val_vids = set(all_vids[cut_vid:])
+
+train_idx = [i for v in train_vids for i in vid2idx[v]]
+val_idx = [i for v in val_vids for i in vid2idx[v]]
+
+train_ds = FramesVQADataset(
+    args.dataset_json,
+    args.frames_root,
+    processor,
+    max_images=args.max_images,
+    short_side=args.short_side,
+    indices=train_idx,
+    frame_picker=args.frame_picker,
+    seed=args.seed,
+    mode="train",
+)
+val_ds = FramesVQADataset(
+    args.dataset_json,
+    args.frames_root,
+    processor,
+    max_images=(args.eval_max_images or args.max_images),
+    short_side=(args.eval_short_side or args.short_side),
+    indices=val_idx,
+    frame_picker="uniform",
+    seed=args.seed,
+    mode="eval",
+)
+\end{lstlisting}
+
+For evaluation, we compute accuracy at the token level. After obtaining the logits and labels from the Hugging Face Trainer, we locate the last non-masked token in each sequence, interpret it as the answer token, and compare the predicted class with the ground-truth token. This metric directly corresponds to the proportion of questions RoadBuddy answers correctly.
+
+\begin{lstlisting}[language=Python]
+def compute_metrics_fn(eval_pred):
+    """
+    Compute multiple-choice accuracy based on the final non-masked token.
+
+    This is the most natural metric for RoadBuddy, since the model is trained
+    to output exactly one answer letter per question.
+    """
+    preds, labels = eval_pred
+    if isinstance(preds, (tuple, list)):
+        preds = preds[0]
+    logits = np.asarray(preds)
+    label_ids = np.asarray(labels)
+    accs = []
+    for i in range(label_ids.shape[0]):
+        mask = label_ids[i] != -100
+        if not mask.any():
+            continue
+        last_idx = np.where(mask)[0][-1]
+        pred_id = logits[i, last_idx].argmax(-1)
+        true_id = label_ids[i, last_idx]
+        accs.append(float(pred_id == true_id))
+    acc = float(np.mean(accs)) if accs else 0.0
+    return {"accuracy": acc}
+\end{lstlisting}
+
+\subsection{Joint LoRA Training Strategy}
+
+In practice, we freeze all non-LoRA parameters and train all LoRA weights jointly for a total number of epochs equal to the sum of \texttt{epochs\_stage1} and \texttt{epochs\_stage2}. Conceptually, these two hyperparameters represent a coarse allocation of training budget that can be tuned independently, but in this implementation they simply add up to the total number of epochs. This joint training strategy is stable and simple while still allowing the model to adapt both its vision and language components to the RoadBuddy domain.
+
+\begin{lstlisting}[language=Python]
+def is_lora_param(name: str) -> bool:
+    """Return True if a parameter name belongs to a LoRA adapter."""
+    return ("lora_" in name) or ("lora_A" in name) or ("lora_B" in name)
+
+def main():
+    # ... (argument parsing, seeding, dataset creation) ...
+
+    # 1) Build model and processor
+    model, processor = build_model_and_processor(args.model_name, args.lora_r)
+
+    # 2) Freeze all base weights and train all LoRA parameters
+    print("\n========== JOINT: Train language + vision LoRA together ==========\n")
+    for name, param in model.named_parameters():
+        if not is_lora_param(name):
+            param.requires_grad = False      # base model is fully frozen
+        else:
+            param.requires_grad = True       # all LoRA parameters are trainable
+
+    # 3) Total number of training epochs
+    total_epochs = args.epochs_stage1 + args.epochs_stage2
+
+    targs = TrainingArguments(
+        output_dir=os.path.join(args.output_dir, "joint"),
+        per_device_train_batch_size=args.bsz,
+        per_device_eval_batch_size=1,
+        gradient_accumulation_steps=args.grad_acc,
+        learning_rate=args.lr_stage1,
+        num_train_epochs=total_epochs,
+        warmup_ratio=0.03,
+        logging_steps=args.logging_steps,
+        eval_strategy=args.evaluation_strategy,
+        save_strategy=args.evaluation_strategy,
+        eval_steps=args.eval_steps,
+        save_steps=args.save_steps,
+        save_total_limit=2,
+        load_best_model_at_end=True,
+        metric_for_best_model="eval_loss",
+        greater_is_better=False,
+        fp16=True,
+        bf16=False,
+        dataloader_num_workers=args.num_workers,
+        dataloader_pin_memory=True,
+        report_to="none",
+        remove_unused_columns=False,
+        gradient_checkpointing=True,
+        eval_accumulation_steps=1,
+        max_grad_norm=1.0,
+    )
+
+    collate = Collator(processor, max_length=args.max_length)
+
+    trainer = Trainer(
+        model=model,
+        args=targs,
+        data_collator=collate,
+        train_dataset=train_ds,
+        eval_dataset=val_ds if args.evaluation_strategy != "no" else None,
+        compute_metrics=compute_metrics_fn if args.evaluation_strategy != "no" else None,
+    )
+
+    # 4) Train with Unsloth helper
+    trainer_stats = unsloth_train(trainer)
+    print(trainer_stats)
+
+    # 5) Save final LoRA adapter and processor
+    adapter_dir = os.path.join(args.output_dir, "lora_adapter_joint")
+    os.makedirs(adapter_dir, exist_ok=True)
+    model.save_pretrained(adapter_dir)
+    processor.save_pretrained(args.output_dir)
+    print("\n✅ Saved JOINT LoRA to:", adapter_dir)
+
+if __name__ == "__main__":
+    main()
+\end{lstlisting}
+
+By training only the LoRA adapters on top of a 4-bit quantized model, RoadBuddy can effectively specialize to Vietnamese traffic VQA on a single GPU. The multi-frame design gives the model access to richer temporal context, the strict single-letter supervision simplifies evaluation and deployment, and the joint LoRA training ensures that both visual and linguistic capacities are aligned with the domain. Together, these components transform a generic vision–language base model into a focused RoadBuddy expert that significantly improves over the initial 46\% baseline based on ZaloAI training dataset.
+
+\section{Efficient Deployment with GGUF and Llama.cpp}
+
+To enable efficient inference on consumer hardware, we convert the fine-tuned model to the GGUF format. This involves merging the LoRA adapters into the base model and then quantizing the weights.
+
+\subsection{Merging and Conversion}
+
+First, we merge the LoRA weights into the base Qwen3-VL-4B model. Then, we use the \texttt{llama.cpp} conversion script to produce a GGUF file.
+
+\begin{lstlisting}[language=Python]
+# 1. Merge LoRA into base model
+from peft import PeftModel
+from transformers import Qwen3VLForConditionalGeneration, AutoTokenizer
+
+base_model = "Qwen/Qwen3-VL-4B-Instruct"
+lora_dir = "./Qwen3-VL-4B-SFT-LoRA"
+
+model = Qwen3VLForConditionalGeneration.from_pretrained(base_model, device_map="auto")
+model = PeftModel.from_pretrained(model, lora_dir)
+merged_model = model.merge_and_unload()
+merged_model.save_pretrained("qwen3vl4b_merged")
+tokenizer = AutoTokenizer.from_pretrained(base_model)
+tokenizer.save_pretrained("qwen3vl4b_merged")
+
+# 2. Convert to GGUF using llama.cpp
+# python llama.cpp/convert_hf_to_gguf.py qwen3vl4b_merged --outfile Qwen3-4B-SFT.gguf --outtype f16
+\end{lstlisting}
+
+This GGUF model can be served using \texttt{llama-server}, providing a lightweight and fast inference API.
+
+\section{Inference and Submission Pipeline for RoadBuddy}
+
+Once the model is converted to GGUF, we use \texttt{llama-server} to host the model and a Python script to query it. This decouples the heavy model inference from the application logic.
+
+\subsection{Serving the Model}
+
+We start the inference server with the converted GGUF model:
+
+\begin{lstlisting}[language=bash]
+llama-server -m Qwen3-4B-SFT.gguf --port 8080
+\end{lstlisting}
+
+\subsection{Inference Script}
+
+The script \texttt{infer\_and\_submit\_train\_hf.py} connects to the \texttt{llama-server} API to score answer options. Instead of loading the model directly, it sends images and prompts to the server and retrieves log-probabilities.
+
+\begin{lstlisting}[language=Python]
+class VisionScorer:
+    """
+    Qwen3-VL-4B GGUF model via llama-server API.
+    """
+    def __init__(self, api_url: str = "http://127.0.0.1:8080"):
+        self.api_url = api_url.rstrip("/")
+        self.completions_url = f"{self.api_url}/v1/completions"
+
+    def score_letters(self, images: List[Image.Image], question: str, choices: List[str]) -> Dict[str, float]:
+        # ... (prompt construction) ...
+
+        # Encode images to base64
+        images_b64 = [encode_image(img) for img in images]
+
+        scores = {}
+        for L in letters:
+            payload = {
+                "prompt": user_text + L,
+                "max_tokens": 1,
+                "logprobs": 5,
+                "image_data": [{"data": b64} for b64 in images_b64] # Simplified
+            }
+            response = requests.post(self.completions_url, json=payload)
+            # ... (extract logprobs for letter L) ...
+            scores[L] = token_logprob
+        return scores
+\end{lstlisting}
+
+\subsection{Running Inference}
+
+The script can be run to generate the submission file, pointing to the running API server.
+
+\begin{lstlisting}[language=bash]
+python infer_and_submit_train_hf.py \
+    --test_json data/public_test/public_test.json \
+    --video_root data/public_test/videos \
+    --frames_root data/test_frames_336_temporal \
+    --api_url http://127.0.0.1:8080 \
+    --num_extract_frames 4 \
+    --short_side 336 \
+    --max_images 3 \
+    --submission_out submission.csv
+\end{lstlisting}
+
+This setup allows for scalable and efficient inference, suitable for the RoadBuddy deployment environment.
+
+\end{document}

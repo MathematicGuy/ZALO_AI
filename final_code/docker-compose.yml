@@ -1,0 +1,30 @@
+version: '3.8'
+
+services:
+  zac2025:
+    image: zac2025:latest
+    container_name: zac2025
+    build:
+      context: .
+      dockerfile: Dockerfile
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - CUDA_VISIBLE_DEVICES=0
+      - PYTHONUNBUFFERED=1
+      - TZ=Asia/Ho_Chi_Minh
+    volumes:
+      - .:/code
+      - ./data:/data
+      - ./result:/result
+    working_dir: /code
+    stdin_open: true
+    tty: true
+    shm_size: '8gb'
+    command: /bin/bash

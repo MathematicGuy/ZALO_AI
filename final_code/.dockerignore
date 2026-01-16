@@ -1,0 +1,15 @@
+.git
+.gitignore
+.vscode
+.venv
+__pycache__
+*.pyc
+*.pyo
+*.egg-info
+.pytest_cache
+.coverage
+*.csv
+*.gguf
+*.mp4
+data/
+.DS_Store
